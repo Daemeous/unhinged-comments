@@ -13,6 +13,16 @@ A Claude Code skill that writes code comments the way they get written at a game
 
 That comment is from a real run on renderer work in [my fork](https://github.com/Daemeous/rood-boi) of [rood-boi](https://github.com/noprompt/rood-boi). Everything in it is true. There really was a frame 40, its reader really was never found, and the last line is a real testing instruction.
 
+## Why this exists
+
+I asked Claude to optimise some badly inefficient renderer code in my rood-boi port, then left the house for a few hours. When I got back and sat down, it immediately started another test build. It had been fighting the code the whole time and was still going: bisecting, reverting, getting a VM killed, and starting again.
+
+Any human programmer would have been screaming into the comments by then. Claude was calm and polite about all of it. I felt that work deserved a voice that matched it.
+
+I'd also just been reading Valve's Source engine comments, which are the gold standard for this kind of tired, honest, slightly broken voice. So that's where the skill learned to talk, and the rood-boi code was the first thing it talked about.
+
+It now has that voice, for ill or for iller.
+
 ## The one rule
 
 **Every unhinged comment must still be TRUE and USEFUL.** Under the screaming, it has to say why the code exists, what breaks if you change it, what the magic number means, or what the real fix would be. Take the emotion out and a fact should be left. If nothing is left, the skill deletes the comment.
