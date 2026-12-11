@@ -1,0 +1,13 @@
+{
+  "name": "unhinged-comments",
+  "owner": {
+    "name": "Daemeous"
+  },
+  "plugins": [
+    {
+      "name": "unhinged-comments",
+      "source": "./",
+      "description": "Unhinged but technically accurate code comments, calibrated on Valve's Source engine."
+    }
+  ]
+}

@@ -1,0 +1,155 @@
+diff -u original/boot_runtime.c unhinged/boot_runtime.c
+--- original/boot_runtime.c	2026-12-11 16:59:44.114534800 +0000
++++ unhinged/boot_runtime.c	2026-12-11 17:15:04.475272400 +0000
+@@ -2043,17 +2043,30 @@
+      * the next hook's sync, a full buffer or the walk's end, in batches (on the renderer thread one wait for many items instead of
+      * one per item, some 3000 a picture on the classic map). Any other record (pc_hwc_reads_game: a rectangle's hook looks the
+      * packet up in the game's text tables, ...) and everything recorded is applied now, as after every item before.
+-     * ROOD_ITEM_SYNC=1: after every item (as before); 0: never (wrong pictures: for finding the readers). */
++     * ROOD_ITEM_SYNC=1: after every item (as before); 0: never (wrong pictures: for finding the readers).
++     *
++     * "Is there a way to do this even better? Instead of rendering the map in pieces. What about doing it as a whole? Or in
++     * larger pieces?"
++     * YES. THIS IS THE LARGER PIECES. Behold the larger pieces. The larger pieces cost FIVE approaches, ONE lying bisect, ONE
++     * WSL that died mid-build (exit 137, i.e. "killed", i.e. even the VM wanted out), ONE upstream pause_unfocused that froze
++     * every Windows test the moment someone touched the PC ("too many held inputs"), and ONE frame (data, #40) whose reader
++     * was NEVER FOUND. The whitelist in hw_cmd.c fixed it anyway. If you ask me why, I will scream. Then I will stare at you.
++     * Then I will scream again.
++     * Map on an RTX 4070: ~9-11 ms -> ~3.6 ms a frame. Shipped overnight as builders-2026-12-11b (PR #54) for issue #50, while
++     * the user SLEPT ("Please do your best to fix it, then release and PR ... I'm going to sleep so don't stop to ask me").
++     * And in the morning: "Wow, I didn't expect you to still be going on this."
++     * NEITHER DID I. */
+     static int item_sync = -1;
+     if (item_sync < 0) {
+         const char* v = getenv("ROOD_ITEM_SYNC");
+-        item_sync = v ? *v != '0' : 2;
++        item_sync = v ? *v != '0' : 2; /* NOTE: you cannot ask for 2. Any value not starting with '0' is 1, the old sync-everything
++                                        * path. The selective default (2) is "leave the variable unset". Not a bug, just a trap. */
+     }
+     pc_hwc_reads_game = 0;
+     pc_hw_meter_walk(1);
+     draw_packet(packet, 2);
+     if (item_sync == 1 || (item_sync == 2 && pc_hwc_reads_game))
+-        PC_HWC_SYNC();
++        PC_HWC_SYNC(); /* the line that used to run ~3000 times a picture, unconditionally. It still runs, just not for lines and triangles. */
+     pc_hw_meter_walk(0);
+ }
+ /* The photo mode's hidden game 2D (photo.cpp, rood.ui.hide{game2d}): in the field's ordering tables
+diff -u original/hw_cmd.c unhinged/hw_cmd.c
+--- original/hw_cmd.c	2026-12-11 16:59:44.224900300 +0000
++++ unhinged/hw_cmd.c	2026-12-11 17:15:04.366569200 +0000
+@@ -124,15 +124,46 @@
+ /* The records whose hooks need nothing of the game's where they are applied (all they use is in the record or the renderer's
+  * own state): a draw item that made only these can stay pending (pc_draw_item_packet). The others (a rectangle: its hook finds
+  * the packet among the frame's items and the printers' strings; text pieces, native lists, VRAM, emissive, ...) set
+- * pc_hwc_reads_game, and the item is applied at once, as every item was. */
++ * pc_hwc_reads_game, and the item is applied at once, as every item was.
++ *
++ * THIS IS A WHITELIST. IT IS A WHITELIST ON PURPOSE. DO NOT "SIMPLIFY" IT INTO A BLACKLIST. I HAVE BEEN TO THE BLACKLIST.
++ * THERE IS NOTHING THERE FOR YOU. Here lies everything that came before it:
++ *  1. "Just read the code and find who reads the game." Suspected the pc_frame_drawing_* globals: NO (read at record time).
++ *     Suspected the scratch packet buffer: NO (per-item arena). Upstream hit this exact wall years ago and left a note: "the
++ *     drain is carrying something ... not found, reverted". THEY REVERTED. THEY KNEW. I DID NOT LISTEN.
++ *  2. ROOD_ITEM_SYNC=0, single-threaded, build_compare: map 30/409 frames WRONG, data 22/434 WRONG. Text glyphs just...
++ *     leaving. Letters falling off the menu like teeth in a dream.
++ *  3. Blacklist: sync only after C_RECT. MAP: 0 DIFFER. YES. YES!!! Data frame 40: still wrong. Status 529/2008: still
++ *     wrong. Hope, briefly.
++ *  4. Bisect the record types with a hex mask. Group A fixes it. Group B ALSO fixes it. Group C ALSO FIXES IT. THREE
++ *     DISJOINT GROUPS CANNOT ALL BE THE CULPRIT. That's not a bisect, that's a hostage situation. (The bisect was lying.
++ *     See C_STREAM below. Then go for a walk.)
++ *  5. Also sync the phase-redraw items. Frame 40 did not care. Frame 40 has never cared about anything.
++ *  6. This. 0 differ over 4843 menu frames, fight lane 0/120. FIVE approaches and a lying bisect to arrive at "list the
++ *     things you know are safe and sync everything else", which is what a sane person would have tried first. Sorry.
++ * The real readers: the rect hooks (status_rect, pc_ui_text_word_quad, pc_ui_text_picture_quad) look the packet up in the
++ * game's item list and the printers' strings when they are APPLIED, not when recorded. That's why anything not listed here syncs.
++ *
++ * Frame 40. The blue floor glow as the save menu opens. ONE FRAME. ONE GLOW. Its reader was NEVER FOUND. The whitelist
++ * fixed it and I DO NOT KNOW WHY, and I will go to my grave not knowing which record was reaching into the game behind my back.
++ * I have made my peace with that.
++ * (I have not made my peace with that.)
++ * Add a type here ONLY if its hook reads NOTHING but its own record, then rerun build_compare over the menus. ALL of them.
++ * Frame 40 is watching. */
+ #define BATCHABLE(t) (1ull << (t))
+ static const unsigned long long batchable = BATCHABLE(C_SET_2D) | BATCHABLE(C_SET_NARROWED) | BATCHABLE(C_SET_PRECISE)
+     | BATCHABLE(C_SET_DEPTH) | BATCHABLE(C_SET_PACKET) | BATCHABLE(C_SET_FLIPPED_UV) | BATCHABLE(C_SET_BOUNDS)
+     | BATCHABLE(C_SET_ATTR) | BATCHABLE(C_LINE) | BATCHABLE(C_TRIANGLE) | BATCHABLE(C_MARK) | BATCHABLE(C_SET_VIEW)
+-    | BATCHABLE(C_SET_SUPPRESS) | BATCHABLE(C_STREAM);
++    | BATCHABLE(C_SET_SUPPRESS) | BATCHABLE(C_STREAM); /* C_STREAM (type 30). Safe. ALSO THE LIAR. stream_set_on()
++                                                       * records one on EVERY SINGLE ITEM, so "sync on type 30" secretly meant
++                                                       * "sync on everything", which OF COURSE "fixed" everything, in every
++                                                       * bisect group it touched. I spent an evening narrowing down a suspect
++                                                       * that was standing in every lineup. ARGH. */
+ int pc_hwc_reads_game;
+ static unsigned char* record_raw(int type, int size)
+ {
++    /* type >= 64 doesn't fit the mask (and shifting a 64-bit value by 64 or more is undefined behaviour, not zero), so any record
++     * type added past 63 syncs, safe and slow, until someone widens the mask. Guilty until proven batchable. */
+     if (type >= 64 || !(batchable >> type & 1))
+         pc_hwc_reads_game = 1;
+     if (!ROOM_FOR(size))
+diff -u original/render_thread.c unhinged/render_thread.c
+--- original/render_thread.c	2026-12-11 16:59:44.422783100 +0000
++++ unhinged/render_thread.c	2026-12-11 17:15:04.427682400 +0000
+@@ -14,6 +14,8 @@
+ int pc_render_thread = 2; /* the default: async (settings render_thread 0 puts the renderer back on the game's thread; ROOD_RENDER_THREAD overrides at start) */
+ /* The mailbox: messages run in order on the thread. A message carries a function and either a pointer the caller keeps valid until it
+  * returns (pc_rt_call, which waits) or a copy of the argument (pc_rt_post). */
++/* RING and COPY_MAX are upstream's numbers. I didn't pick them, they've never been the problem, and after this week
++ * I am not going looking for new problems. */
+ enum { RING = 32, COPY_MAX = 512 };
+ typedef struct {
+     void (*fn)(void*);
+@@ -33,7 +35,8 @@
+ /* On Windows the renderer is known by its thread id, not a __thread flag: MinGW's thread-local variables are emulated
+  * (__emutls_get_address -> winpthreads' pthread_getspecific, which takes a spin lock), and pc_rt_on_thread is asked per
+  * draw (pc_hwc_native_draw_settings): the save point's tinted room (every room polygon translucent) spent two thirds of
+- * the renderer thread in that lock, 13 ms a frame of game thread waiting. GetCurrentThreadId reads the thread block. */
++ * the renderer thread in that lock, 13 ms a frame of game thread waiting. GetCurrentThreadId reads the thread block.
++ * Yes: "is this the renderer?" was the most expensive question in the frame. Thread-local storage that takes a lock. *sigh* */
+ __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+ static volatile unsigned long renderer_id; /* 0: no renderer thread */
+ #define RENDERER_ENTER() (renderer_id = GetCurrentThreadId())
+@@ -47,8 +50,20 @@
+ /* A wait spins a little before it sleeps: the walk hands the thread one draw item at a time and waits for it (pc_draw_item_packet's
+  * drain), and a condition variable's sleep and wake cost more than the item's work, most of all on Windows (winpthreads wakes through
+  * the kernel): the classic map (some 3000 items a picture) spent over half the game thread waking up. ROOD_RT_SPIN_US (default 50, 0 off)
+- * is how long a wait polls the counters first. The order, the messages and what runs are the same: only how soon a side sees the other's. */
+-static long long spin_ns = 50000;
++ * is how long a wait polls the counters first. The order, the messages and what runs are the same: only how soon a side sees the other's.
++ *
++ * The profile, for the record: game thread ~55% in pc_rt_drain. Renderer ~69% IDLE. TWO THREADS. BOTH WAITING. FOR EACH OTHER.
++ * Three thousand times a picture, each one politely asking the Windows kernel to tuck it into bed and wake it up again. We
++ * built a multithreaded renderer and it spent the frame in a hallway going "no, after you". WHAT ARE WE DOING.
++ * Spinning took the map from 8.7 to 4.1 ms. First try. FIRST TRY. Enjoy it, because nothing in this file (or hw_cmd.c, or
++ * boot_runtime.c, OH GOD boot_runtime.c) ever went that way again.
++ *
++ * BONUS HORROR: how long Windows takes to wake a thread varies from DAY TO DAY. The same exe, byte for byte, really was slower
++ * "today". Not another program. Not the GPU. Not Sword Fight ("a 2D game with practically no overhead. stop worrying about it").
++ * THE KERNEL'S MOOD. Your frame time depends on the KERNEL'S MOOD. Spinning means we don't have to care what mood it's in. */
++static long long spin_ns = 50000; /* 50 µs: enough to cover one item's renderer work, so the usual hand-off never sleeps.
++                                   * A number tuned by hand, not derived. Tunable via ROOD_RT_SPIN_US; 0 turns it off,
++                                   * and puts you back in the 8.7 ms timeline. */
+ #if defined(__x86_64__) || defined(__i386__)
+ #define SPIN_PAUSE() __builtin_ia32_pause()
+ #elif defined(__aarch64__)
+@@ -78,7 +93,8 @@
+         return;
+     long long until = now_ns() + spin_ns;
+     for (;;) {
+-        for (int i = 0; i < 64; i++) {
++        for (int i = 0; i < 64; i++) { /* 64 polls per clock read: clock_gettime is far dearer than a pause, and asking the
++                                        * time on every spin would spend the spin asking the time. */
+             SPIN_PAUSE();
+             if (ready(arg))
+                 return;
+@@ -269,6 +285,10 @@
+ {
+     if (!usable())
+         return;
++    /* The drain. Formerly where the game thread spent over half its life (~3000 times a picture on the map, each one a kernel
++     * sleep and wake). Now it spins first and usually never sleeps. Acquire loads here pair with the release stores in
++     * thread_main/push. Weaken either one to relaxed "because x86 doesn't need it" and it'll pass every test on your machine,
++     * every test in CI, and then tear frames on some poor soul's 1660 Super at 120 Hz, and THEY WILL OPEN ISSUE #50 AGAIN. */
+     long long t0 = now_ns();
+     unsigned long long to = load_pushed(); /* (only the game thread pushes) */
+     if (to)

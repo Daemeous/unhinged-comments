@@ -1,0 +1,1475 @@
+#include "scene_capture.h"
+/* The draw walk's commands to the hardware renderer (hw_cmd.h). Host state: nothing here is game state. */
+#include "hw_cmd.h"
+#include "photo_effects.h"
+#include "renderer_rq.h"
+#include "hw_registry.h"
+#include "render_thread.h"
+#include "ui_text.h"
+#include "ui_upscale.h"
+#include "ui_draw_settings.h"
+#include "ui_bubbles.h"
+#include "render.h"
+#include "emissive.h"
+#include "antialias.h"
+#include "dev_state.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <string.h>
+
+/* The renderer's hooks, applied by the consumer (gpu_hw.c). */
+extern void pc_hw_set_2d(int);
+extern void pc_hw_set_narrowed(void) __attribute__((weak));
+extern void pc_hw_set_precise(const float*);
+extern void pc_hw_screen_line_delta(const short*);
+extern void pc_hw_screen_effect_delta(const short*);
+extern void pc_hw_set_depth(const int*);
+extern void pc_hw_set_packet(const void*);
+extern void pc_hw_set_flipped_uv(const int*, const int*);
+extern void pc_hw_set_bounds(int, int, int, int, unsigned, unsigned, unsigned, const int*, const int*, uint64_t);
+extern void pc_hw_set_attr(const pc_hw_attr*, int, int);
+extern void pc_hw_set_sphere(const pc_hw_sphere_seg*);
+extern int pc_sphere_segment(int, pc_hw_sphere_seg*);
+extern void pc_hw_set_view(int);
+extern void pc_hw_set_settings(const int*);
+extern int pc_present_fades_on(void) __attribute__((weak)); /* project_settings.cpp: interp_ui_fades under the master */
+extern int pc_present_effects_on(void) __attribute__((weak));
+extern void pc_hw_set_exact(const float*, int, uint64_t);
+extern void pc_hw_clear_exact(void);
+extern void pc_hw_ui_motion(const pc_ui_motion*);
+extern void pc_hw_dialogue_end(int, int, int);
+extern void pc_hw_skip_present_now(unsigned);
+extern unsigned pc_ph_vsync(void) __attribute__((weak));
+extern unsigned pc_vsync_count(void);
+extern int pc_hw_scale_hold, pc_materials_baked, pc_widescreen_cover;
+extern int pc_vk_active __attribute__((weak));
+extern void pc_material_graph_publish(void) __attribute__((weak));
+extern void pc_material_detail_publish(void) __attribute__((weak));
+extern void pc_materials_publish(void) __attribute__((weak));
+extern void pc_emissive_catalog_publish(void) __attribute__((weak));
+extern int pc_hw_perspective, pc_hw_texture_filter, pc_hw_subpixel, pc_hw_interpolate, pc_hw_menu_studio;
+extern void pc_hw_frame_menu_model(int);
+extern void pc_hw_ui_position(uint64_t order);
+extern void pc_hw_frame_ui(const pc_ui_record*, int);
+extern void pc_hw_set_suppress(int);
+extern void pc_hw_set_call(unsigned, float);
+#include "view.h"
+extern __thread int pc_present_inside;
+extern void pc_hw_native_marker(unsigned, int, int, const int*, unsigned, int) __attribute__((weak));
+extern void pc_hw_native_translucent(unsigned, int, int, int, int, const int*, unsigned, int) __attribute__((weak));
+extern void pc_hw_ot_native_area(const int*) __attribute__((weak));
+extern void pc_hw_rect(int, int, int, int, int, int, unsigned, unsigned, unsigned, unsigned, unsigned, const int*, int, int);
+extern void pc_hw_line(int, int, int, int, unsigned, unsigned, int, unsigned, const int*, int);
+extern void pc_vram_census_sample(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1) __attribute__((weak)); /* boot_runtime.c: the VRAM role census (T5-0) */
+extern void pc_hw_mark(int, int, int, int);
+extern void pc_hw_mark_drawn(const int*);
+extern void pc_hw_drawn_area(const int* clip, const int* bounds, int* area);
+extern int pc_hw_text_quad_decide(int, const float*, const int*, unsigned, unsigned, unsigned, const int*, pc_ui_text_piece_info*);
+extern void pc_hw_text_piece_apply(const pc_ui_text_piece_info*, unsigned, unsigned, unsigned, int, int, const void*);
+extern void pc_hw_text_piece_end(void);
+extern void pc_emissive_note_instance(uint32_t, const void*, int, int, unsigned, unsigned);
+extern void pc_emissive_mesh_gone(uint32_t);
+extern void pc_emissive_room_mesh(uint32_t, unsigned, unsigned, unsigned);
+extern void pc_emissive_frame_room(int valid, int zone, int room);
+extern void pc_hw_frame_background(pc_view_background, const int[4]);
+extern void pc_hw_fill(int, int, int, int, int, int, int, const uint16_t*, uint64_t);
+extern void pc_hw_upload(int, int, int, int, const uint16_t*, pc_upload_role, uint64_t);
+extern void pc_hw_copy(int, int, int, int, int, int, int, int, uint64_t);
+extern void pc_hw_sample_texture(unsigned, unsigned, unsigned, int, int, int, int, const int*);
+extern void pc_stream_apply(int op, unsigned tag, const int* v, int n); /* boot_runtime.c: the digest's side of a record */
+extern void pc_stream_apply_words(const uint32_t* p, unsigned n);
+extern void pc_hw_begin_ot(void);
+extern void pc_hw_end_ot(void);
+extern int pc_hw_active;
+extern int pc_hw_store; /* gpu_hw.c: the null renderer keeps the texture memory */
+extern int pc_gpu_immediate; /* DrawPrim, not an ordering table: ui_text identifies the info signs by it */
+extern const void* pc_gpu_command; /* the packet a rectangle or text quad draws (boot_runtime.c) */
+
+enum { C_SET_2D = 1, C_SET_NARROWED, C_SET_PRECISE, C_SET_DEPTH, C_SET_PACKET, C_SET_FLIPPED_UV, C_SET_BOUNDS, C_SET_ATTR, C_NATIVE_MARKER, C_NATIVE_TRANSLUCENT, C_OT_NATIVE_AREA, C_RECT, C_LINE, C_TRIANGLE, C_MARK, C_TEXT_PIECE, C_TEXT_PIECE_DONE, C_EMISSIVE_NOTE, C_EMISSIVE_GONE, C_EMISSIVE_ROOM_MESH, C_FRAME_ROOM, C_VRAM_FILL, C_VRAM_UPLOAD, C_VRAM_COPY, C_SET_VIEW, C_BEGIN_OT, C_END_OT, C_SET_SUPPRESS, C_TEXTURE_SAMPLE, C_STREAM, C_STREAM_WORDS, C_FRAME_MENU_MODEL, C_SET_SETTINGS, C_SET_EXACT, C_CLEAR_EXACT, C_SKIP_PRESENT, C_SPHERE, C_FRAME_UI };
+
+enum { C_UI_MOTION = C_FRAME_UI + 1, C_DIALOGUE_END, C_PHOTO_EFFECT, C_PHOTO_EFFECT_END };
+enum { C_FRAME_BACKGROUND = C_PHOTO_EFFECT_END + 1, C_PHOTO_PLACEMENT, C_PHOTO_PLACEMENT_END, C_SCREEN_EFFECT, C_UI_POSITION, C_UI_DRAW_SETTINGS };
+
+struct pc_hwc_mirror_t pc_hwc_mirror = { .cur_effect = -1, .poly_effect = -1, .settings = { 1, 0, 1, 1, 1, 1, 1 } }; /* (the settings: the renderer's defaults, gpu_hw.c) */
+int pc_hwc_pending;
+/* ROOD_HWC_INLINE=1: every record is applied at once, as the walk called the hooks before the buffer (the proof's reference:
+ * the same binary, identical frames expected with and without). */
+static int inline_mode = -1;
+static int inline_now(void)
+{
+    if (inline_mode < 0)
+        inline_mode = getenv("ROOD_HWC_INLINE") != NULL;
+    return inline_mode;
+}
+/* A batch: the records of a stretch of the walk and the pixel payload of its raster posts (a pool the apply empties, and a block of its own
+ * for a post too big for it). The producer fills the current batch; a flush hands it over (applied in place when there is no renderer
+ * thread, posted to it otherwise, and the producer goes on in a free one). */
+#define POOL_PIXELS (1 << 21)
+typedef struct {
+    unsigned char buffer[1 << 18]; /* a walk's records: about 40 bytes each, a few thousand a frame at most */
+    unsigned vsync;                /* the game clock when the batch was published */
+    int pending;                   /* bytes recorded (while the batch is current, pc_hwc_pending is the count) */
+    uint16_t pool[POOL_PIXELS];
+    size_t pool_used;
+    int busy;                      /* posted and not yet applied */
+} batch;
+enum { BATCHES = 3 };
+static batch batches[BATCHES];
+static batch* current = &batches[0];
+#define ROOM_FOR(n) ((int)sizeof current->buffer - pc_hwc_pending >= (n) + 1)
+static void hwc_post(void);
+
+/* The records whose hooks need nothing of the game's where they are applied (all they use is in the record or the renderer's
+ * own state): a draw item that made only these can stay pending (pc_draw_item_packet). The others (a rectangle: its hook finds
+ * the packet among the frame's items and the printers' strings; text pieces, native lists, VRAM, emissive, ...) set
+ * pc_hwc_reads_game, and the item is applied at once, as every item was.
+ *
+ * THIS IS A WHITELIST. IT IS A WHITELIST ON PURPOSE. DO NOT "SIMPLIFY" IT INTO A BLACKLIST. I HAVE BEEN TO THE BLACKLIST.
+ * THERE IS NOTHING THERE FOR YOU. Here lies everything that came before it:
+ *  1. "Just read the code and find who reads the game." Suspected the pc_frame_drawing_* globals: NO (read at record time).
+ *     Suspected the scratch packet buffer: NO (per-item arena). Upstream hit this exact wall years ago and left a note: "the
+ *     drain is carrying something ... not found, reverted". THEY REVERTED. THEY KNEW. I DID NOT LISTEN.
+ *  2. ROOD_ITEM_SYNC=0, single-threaded, build_compare: map 30/409 frames WRONG, data 22/434 WRONG. Text glyphs just...
+ *     leaving. Letters falling off the menu like teeth in a dream.
+ *  3. Blacklist: sync only after C_RECT. MAP: 0 DIFFER. YES. YES!!! Data frame 40: still wrong. Status 529/2008: still
+ *     wrong. Hope, briefly.
+ *  4. Bisect the record types with a hex mask. Group A fixes it. Group B ALSO fixes it. Group C ALSO FIXES IT. THREE
+ *     DISJOINT GROUPS CANNOT ALL BE THE CULPRIT. That's not a bisect, that's a hostage situation. (The bisect was lying.
+ *     See C_STREAM below. Then go for a walk.)
+ *  5. Also sync the phase-redraw items. Frame 40 did not care. Frame 40 has never cared about anything.
+ *  6. This. 0 differ over 4843 menu frames, fight lane 0/120. FIVE approaches and a lying bisect to arrive at "list the
+ *     things you know are safe and sync everything else", which is what a sane person would have tried first. Sorry.
+ * The real readers: the rect hooks (status_rect, pc_ui_text_word_quad, pc_ui_text_picture_quad) look the packet up in the
+ * game's item list and the printers' strings when they are APPLIED, not when recorded. That's why anything not listed here syncs.
+ *
+ * Frame 40. The blue floor glow as the save menu opens. ONE FRAME. ONE GLOW. Its reader was NEVER FOUND. The whitelist
+ * fixed it and I DO NOT KNOW WHY, and I will go to my grave not knowing which record was reaching into the game behind my back.
+ * I have made my peace with that.
+ * (I have not made my peace with that.)
+ * Add a type here ONLY if its hook reads NOTHING but its own record, then rerun build_compare over the menus. ALL of them.
+ * Frame 40 is watching. */
+#define BATCHABLE(t) (1ull << (t))
+static const unsigned long long batchable = BATCHABLE(C_SET_2D) | BATCHABLE(C_SET_NARROWED) | BATCHABLE(C_SET_PRECISE)
+    | BATCHABLE(C_SET_DEPTH) | BATCHABLE(C_SET_PACKET) | BATCHABLE(C_SET_FLIPPED_UV) | BATCHABLE(C_SET_BOUNDS)
+    | BATCHABLE(C_SET_ATTR) | BATCHABLE(C_LINE) | BATCHABLE(C_TRIANGLE) | BATCHABLE(C_MARK) | BATCHABLE(C_SET_VIEW)
+    | BATCHABLE(C_SET_SUPPRESS) | BATCHABLE(C_STREAM); /* C_STREAM (type 30). Safe. ALSO THE LIAR. stream_set_on()
+                                                       * records one on EVERY SINGLE ITEM, so "sync on type 30" secretly meant
+                                                       * "sync on everything", which OF COURSE "fixed" everything, in every
+                                                       * bisect group it touched. I spent an evening narrowing down a suspect
+                                                       * that was standing in every lineup. ARGH. */
+int pc_hwc_reads_game;
+static unsigned char* record_raw(int type, int size)
+{
+    /* type >= 64 doesn't fit the mask (and shifting a 64-bit value by 64 or more is undefined behaviour, not zero), so any record
+     * type added past 63 syncs, safe and slow, until someone widens the mask. Guilty until proven batchable. */
+    if (type >= 64 || !(batchable >> type & 1))
+        pc_hwc_reads_game = 1;
+    if (!ROOM_FOR(size))
+        hwc_post();
+    unsigned char* at = current->buffer + pc_hwc_pending;
+    at[0] = (unsigned char)type;
+    pc_hwc_pending += 1 + size;
+    return at + 1;
+}
+/* The viewport record's narrowing (view.h: the Hor+ layout the renderer's drawing reads) travels in the stream: a record when it changed, ahead of the
+ * record that follows (and at each present's header fill), so the renderer never reads the game's variable. */
+void pc_hwc_sync_view(void)
+{
+    if (pc_present_inside || pc_rt_on_thread() || pc_view_n() == pc_hwc_mirror.view_n)
+        return; /* (inside a present the game's variable is not the stream's to read: the canary poisons it) */
+    pc_hwc_mirror.view_n = pc_view_n();
+    memcpy(record_raw(C_SET_VIEW, sizeof(int)), &pc_hwc_mirror.view_n, sizeof(int));
+}
+/* The suppress flag (the game side leaves this packet out of the hardware picture: ui_bubbles) travels in the stream like the viewport narrowing: a record
+ * when it changed, ahead of the record that follows, so the renderer never reads the game's variable. */
+void pc_hwc_sync_suppress(void)
+{
+    if (pc_rt_on_thread() || pc_present_inside || pc_hw_suppress == pc_hwc_mirror.suppress)
+        return;
+    pc_hwc_mirror.suppress = pc_hw_suppress;
+    memcpy(record_raw(C_SET_SUPPRESS, sizeof(int)), &pc_hwc_mirror.suppress, sizeof(int));
+}
+static pc_native_draw_settings native_sent, native_renderer;
+static int native_sent_valid;
+static pc_native_draw_settings native_live(void)
+{
+    if (pc_widescreen_cover < 0) {
+        const char* cover = getenv("ROOD_WIDESCREEN_COVER");
+        pc_widescreen_cover = !cover || *cover != '0';
+    }
+    return (pc_native_draw_settings){
+        .vertex_snap = pc_vertex_snap,
+        .room_order = pc_native_room_order,
+        .actor_order = pc_native_actor_order,
+        .scale_hold = pc_hw_scale_hold,
+        .msaa = pc_aa_msaa,
+        .widescreen_cover = pc_widescreen_cover,
+        .ssaa = pc_aa_ssaa,
+        .specular = pc_specular,
+        .auto_height = pc_auto_height,
+        .auto_height_preview = pc_auto_height_preview,
+        .materials_baked = pc_materials_baked,
+        .room_slack = { pc_native_room_slack[0], pc_native_room_slack[1] },
+        .actor_window = pc_native_actor_window,
+        .relief_aniso = pc_relief_aniso,
+        .relief_footprint = pc_relief_footprint,
+        .emissive = pc_emissive,
+        .auto_height_strength = pc_auto_height_strength,
+        .baked_texture_relief = pc_baked_texture_relief,
+        .painted_texture_relief = pc_painted_texture_relief,
+    };
+}
+const pc_native_draw_settings* pc_hwc_native_draw_settings(void)
+{
+    static _Thread_local pc_native_draw_settings live;
+    if (pc_rt_on_thread())
+        return &native_renderer;
+    live = native_live();
+    return &live;
+}
+typedef struct {
+    int valid;
+    float rotation[3][3], translation[3], h, ofx, ofy;
+} draw_camera_record;
+
+static draw_camera_record camera_sent, camera_renderer;
+
+int pc_hwc_scene_camera(float rotation[3][3], float translation[3], float* h, float* ofx, float* ofy)
+{
+    if (!pc_rt_on_thread() && !pc_present_inside)
+        return pc_scene_game_camera(rotation, translation, h, ofx, ofy);
+    if (!camera_renderer.valid)
+        return 0;
+    memcpy(rotation, camera_renderer.rotation, sizeof camera_renderer.rotation);
+    memcpy(translation, camera_renderer.translation, sizeof camera_renderer.translation);
+    *h = camera_renderer.h, *ofx = camera_renderer.ofx, *ofy = camera_renderer.ofy;
+    return 1;
+}
+
+typedef struct {
+    int draw[7];
+    pc_native_draw_settings native;
+    draw_camera_record camera;
+} draw_settings_record;
+
+/* Renderer settings travel with the draw stream and are also refreshed at
+ * the present boundary, for draws from the recorded frame. */
+void pc_hwc_sync_settings(void)
+{
+    if (pc_present_inside || pc_rt_on_thread())
+        return;
+    draw_settings_record now = {
+        .draw = { pc_hw_perspective, pc_hw_texture_filter, pc_hw_subpixel, pc_hw_interpolate, pc_hw_menu_studio,
+            pc_present_fades_on ? pc_present_fades_on() : 1,
+            pc_present_effects_on ? pc_present_effects_on() : 1 },
+        .native = native_live(),
+    };
+    now.camera.valid = pc_scene_game_camera(now.camera.rotation, now.camera.translation,
+        &now.camera.h, &now.camera.ofx, &now.camera.ofy);
+    if (native_sent_valid && !memcmp(&now.camera, &camera_sent, sizeof now.camera)
+        && !memcmp(now.draw, pc_hwc_mirror.settings, sizeof now.draw)
+        && !memcmp(&now.native, &native_sent, sizeof now.native))
+        return;
+    memcpy(pc_hwc_mirror.settings, now.draw, sizeof now.draw);
+    native_sent = now.native;
+    camera_sent = now.camera;
+    native_sent_valid = 1;
+    memcpy(record_raw(C_SET_SETTINGS, sizeof now), &now, sizeof now);
+}
+extern float pc_ui_glide_curve, pc_ui_glide_max;
+
+void pc_hwc_sync_ui_draw_settings(void)
+{
+    if (pc_present_inside || pc_rt_on_thread())
+        return;
+    static pc_ui_draw_settings sent;
+    pc_ui_draw_settings now = {
+        .text = pc_ui_text, .layout = pc_ui_text_layout,
+        .snap = pc_ui_text_snap, .overlay = pc_ui_text_overlay,
+        .upscale = pc_ui_upscale, .subpixel = pc_ui_subpixel, .bubbles = pc_ui_bubbles,
+        .lines = pc_ui_lines, .outline_boost = pc_ui_outline_boost, .wire_width = pc_ui_wire_width,
+        .glide_curve = pc_ui_glide_curve, .glide_max = pc_ui_glide_max,
+    };
+    pc_ui_text_capture(&now);
+    pc_button_prompts_capture(&now.prompts);
+    if (!memcmp(&sent, &now, sizeof now))
+        return;
+    sent = now;
+    memcpy(record_raw(C_UI_DRAW_SETTINGS, sizeof now), &now, sizeof now);
+}
+
+static unsigned char* record(int type, int size)
+{
+    if (!pc_hwc_pending)
+        pc_hwc_sync_ui_draw_settings();
+    pc_hwc_sync_settings();
+    pc_hwc_sync_suppress();
+    pc_hwc_sync_view();
+    return record_raw(type, size);
+}
+
+/* The game submits 2D in painter order. Keep the sequence across frames
+ * because the display may still hold glyphs from a preceding frame. */
+uint64_t pc_hwc_next_2d_order(void)
+{
+    static uint64_t order;
+    return ++order;
+}
+
+void pc_hwc_ui_position(uint64_t order)
+{
+    memcpy(record(C_UI_POSITION, sizeof order), &order, sizeof order);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_ui(const pc_ui_record* ui, int count)
+{
+    const int limit = ((int)sizeof current->buffer - 1 - (int)sizeof count) / (int)sizeof *ui;
+    while (count > 0) {
+        int n = count < limit ? count : limit;
+        const size_t bytes = (size_t)n * sizeof *ui;
+        unsigned char* at = record(C_FRAME_UI, (int)(sizeof n + bytes));
+        memcpy(at, &n, sizeof n);
+        memcpy(at + sizeof n, ui, bytes);
+        ui += n;
+        count -= n;
+    }
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_frame_menu_model(int on)
+{
+    memcpy(record(C_FRAME_MENU_MODEL, sizeof on), &on, sizeof on);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_2d(int is_2d)
+{
+    pc_hwc_mirror.is_2d = is_2d;
+    memcpy(record(C_SET_2D, sizeof is_2d), &is_2d, sizeof is_2d);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_narrowed(void)
+{
+    record(C_SET_NARROWED, 0);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_precise(const float* xy6)
+{
+    memcpy(record(C_SET_PRECISE, 6 * sizeof(float)), xy6, 6 * sizeof(float));
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_ui_motion(const pc_ui_motion* motion)
+{
+    memcpy(record(C_UI_MOTION, sizeof *motion), motion, sizeof *motion);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_photo_effect(const photo_effect_submission* submission,
+    const void* state, const void* table)
+{
+    if (!pc_hw_active)
+        return;
+    int bytes = (int)(sizeof *submission + submission->state_bytes + submission->table_bytes);
+    unsigned char* dst = record(C_PHOTO_EFFECT, bytes);
+    memcpy(dst, submission, sizeof *submission);
+    dst += sizeof *submission;
+    if (submission->state_bytes)
+        memcpy(dst, state, submission->state_bytes);
+    if (submission->table_bytes)
+        memcpy(dst + submission->state_bytes, table, submission->table_bytes);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_photo_effect_end(void)
+{
+    if (!pc_hw_active)
+        return;
+    record(C_PHOTO_EFFECT_END, 0);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_photo_placement(const int64_t* keys, int count, int64_t origin)
+{
+    if (!pc_hw_active)
+        return;
+    for (int first = 0; first < count;) {
+        /* A command must fit in the regular command batch even for a large
+         * coalesced range. Keep the original part index across chunks. */
+        int n = count - first < 128 ? count - first : 128;
+        int header[] = { n, first, count };
+        unsigned char* dst = record(C_PHOTO_PLACEMENT, (int)(sizeof header + n * sizeof *keys));
+        memcpy(dst, header, sizeof header);
+        dst += sizeof header;
+        for (int i = 0; i < n; ++i) {
+            int64_t key = keys[first + i] - origin;
+            memcpy(dst + i * sizeof key, &key, sizeof key);
+        }
+        first += n;
+        if (inline_now())
+            pc_hwc_flush();
+    }
+}
+
+void pc_hwc_photo_placement_end(void)
+{
+    if (!pc_hw_active)
+        return;
+    record(C_PHOTO_PLACEMENT_END, 0);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_dialogue_end(int id, int draw_x, int draw_y)
+{
+    int end[] = { id, draw_x, draw_y };
+    memcpy(record(C_DIALOGUE_END, sizeof end), end, sizeof end);
+    if (inline_now())
+        pc_hwc_flush();
+}
+typedef struct {
+    uint64_t order;
+    float xy[6];
+    int cover;
+} exact_record;
+
+/* A 2D triangle the port builds at unrounded positions (ui_bubbles): the exact positions and the coverage flag, the triangle, then the positions
+ * cleared, as records (the decision of the triangle is the producer's). */
+void pc_hwc_shape_triangle(const float* xy, const int* uv, const int* rgb, unsigned code, unsigned tpage, unsigned clut, unsigned window,
+    const int* clip, int mask_set, int cover)
+{
+    int ixy[6];
+    for (int i = 0; i < 6; i++)
+        ixy[i] = (int)floorf(xy[i] + 0.5f);
+    pc_hwc_set_packet(NULL);
+    exact_record e = { .order = pc_hwc_next_2d_order(), .cover = cover };
+    memcpy(e.xy, xy, sizeof e.xy);
+    memcpy(record(C_SET_EXACT, sizeof e), &e, sizeof e);
+    pc_hwc_triangle(ixy, uv, rgb, code, tpage, clut, window, clip, mask_set, 0);
+    record(C_CLEAR_EXACT, 0);
+    if (inline_now())
+        pc_hwc_flush();
+}
+/* A frame ends without being presented (the hidden charge skip): the batch is closed as at a present, at the vsync the game is at. */
+void pc_hwc_skip_present(void)
+{
+    unsigned vsync = pc_ph_vsync ? pc_ph_vsync() : pc_vsync_count();
+    memcpy(record(C_SKIP_PRESENT, sizeof vsync), &vsync, sizeof vsync);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_depth(const int* depth3)
+{
+    memcpy(record(C_SET_DEPTH, 3 * sizeof(int)), depth3, 3 * sizeof(int));
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_packet(const void* packet)
+{
+    pc_hwc_mirror.poly_effect = pc_hwc_mirror.cur_effect;
+    memcpy(record(C_SET_PACKET, sizeof packet), &packet, sizeof packet);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_set_flipped_uv(const int* xy6, const int* uv6)
+{
+    unsigned char* at = record(C_SET_FLIPPED_UV, 12 * sizeof(int));
+    memcpy(at, xy6, 6 * sizeof(int));
+    memcpy(at + 6 * sizeof(int), uv6, 6 * sizeof(int));
+    if (inline_now())
+        pc_hwc_flush();
+}
+typedef struct {
+    uint64_t order;
+    int x0, y0, x1, y1;
+    unsigned code, tpage, clut;
+    int has_uv, uv[4], clip[4];
+} bounds_record;
+
+void pc_hwc_set_bounds(int x0, int y0, int x1, int y1, unsigned code, unsigned tpage, unsigned clut, const int* uv4, const int* clip4, uint64_t order)
+{
+    bounds_record b = { .order = order, .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1,
+        .code = code, .tpage = tpage, .clut = clut, .has_uv = uv4 != NULL };
+    if (uv4)
+        memcpy(b.uv, uv4, sizeof b.uv);
+    memcpy(b.clip, clip4, sizeof b.clip);
+    memcpy(record(C_SET_BOUNDS, sizeof b), &b, sizeof b);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+void pc_hwc_set_attr(const pc_hw_attr* attr, int screen_x, int screen_w)
+{
+    struct {
+        pc_hw_attr attr;
+        int x, w;
+    } a = { *attr, screen_x, screen_w };
+    pc_hwc_mirror.cur_effect = attr->effect;
+    memcpy(record(C_SET_ATTR, sizeof a), &a, sizeof a);
+    pc_hw_sphere_seg segment;
+    if (attr->sphere && pc_sphere_segment(attr->sphere, &segment)) /* (a segment of the targeting sphere: its shape as this game frame has it, the game's variable is not the stream's to read) */
+        memcpy(record(C_SPHERE, sizeof segment), &segment, sizeof segment);
+    if (inline_now())
+        pc_hwc_flush();
+}
+/* An ordering table starts and ends (DrawOTag, a frame's items): the producer's side (the registrations, the suppress flag, the
+ * bubbles' frame) now, and the renderer's as a record. */
+void pc_hwc_begin_ot(void)
+{
+    pc_hwr_begin_ot();
+    pc_hwc_sync_ui_draw_settings();
+    record(C_BEGIN_OT, 0);
+}
+void pc_hwc_end_ot(void)
+{
+    record(C_END_OT, 0);
+}
+void pc_hwc_frame_background(pc_view_background background, const int area[4])
+{
+    int v[5] = { background, area[0], area[1], area[2], area[3] };
+    memcpy(record(C_FRAME_BACKGROUND, sizeof v), v, sizeof v);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_native_marker(unsigned list, int draw_x, int draw_y, const int* clip4, unsigned window, int mask_set)
+{
+    pc_hwr_marker(list, clip4); /* (the coverage and stale marks the renderer's draw will make, assumed) */
+    struct {
+        unsigned list;
+        int x, y, clip[4];
+        unsigned window;
+        int mask;
+    } m = { list, draw_x, draw_y, { 0, 0, 0, 0 }, window, mask_set };
+    memcpy(m.clip, clip4, sizeof m.clip);
+    memcpy(record(C_NATIVE_MARKER, sizeof m), &m, sizeof m);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_native_translucent(unsigned list, int first, int count, int draw_x, int draw_y, const int* clip4, unsigned window,
+    int mask_set)
+{
+    pc_hwr_translucent(list);
+    struct {
+        unsigned list;
+        int first, count, x, y, clip[4];
+        unsigned window;
+        int mask;
+    } m = { list, first, count, draw_x, draw_y, { 0, 0, 0, 0 }, window, mask_set };
+    memcpy(m.clip, clip4, sizeof m.clip);
+    memcpy(record(C_NATIVE_TRANSLUCENT, sizeof m), &m, sizeof m);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_ot_native_area(const int* clip4)
+{
+    memcpy(record(C_OT_NATIVE_AREA, 4 * sizeof(int)), clip4, 4 * sizeof(int));
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+typedef struct {
+    int x, y, w, h, u, v;
+    unsigned color, code, tpage, clut, window;
+    int clip[4], mask_set, mask_check;
+    const void* command;
+    int immediate;
+    int marked, area[4]; /* the producer marked `area` stale (the renderer marks its own set when it applies the record) */
+    unsigned string; /* the printer's string and advance the packet belongs to, read where the walk is (the call table is the game's) */
+    float advance;
+} rect_record;
+void pc_hwc_rect(int x, int y, int w, int h, int u, int v, unsigned color, unsigned code, unsigned tpage, unsigned clut,
+    unsigned window, const int* clip4, int mask_set, int mask_check)
+{
+    if (code & 4 && &pc_vram_census_sample)
+        pc_vram_census_sample(tpage, clut, u, v, u + w - 1, v + h - 1);
+    rect_record r = { .x = x, .y = y, .w = w, .h = h, .u = u, .v = v, .color = color,
+        .code = code, .tpage = tpage, .clut = clut, .window = window, .mask_set = mask_set,
+        .mask_check = mask_check, .command = pc_gpu_command, .immediate = pc_gpu_immediate };
+    {   /* what it draws is the target's alone: the area is stale in the game's VRAM (the decision a triangle of it would get) */
+        pc_hw_tri_decision d;
+        const int uv[6] = { u, v, u + w, v, u, v + h };
+        const int bounds[4] = { x, y, x + w, y + h };
+        pc_hw_triangle_decide(uv, code, tpage, clip4, pc_hwc_mirror.is_2d, pc_hwc_mirror.poly_effect, 1, pc_hw_suppress, bounds, &d);
+        r.marked = d.mark;
+        memcpy(r.area, d.area, sizeof r.area);
+    }
+    {
+        pc_ui_text_piece_info call = { 0 };
+        if (pc_ui_text_piece_call(pc_gpu_command, &call))
+            r.string = call.string, r.advance = call.advance;
+    }
+    memcpy(r.clip, clip4, sizeof r.clip);
+    memcpy(record(C_RECT, sizeof r), &r, sizeof r);
+    if (inline_now())
+        pc_hwc_flush();
+}
+typedef struct {
+    int x0, y0, x1, y1;
+    unsigned ca, cb;
+    int semi;
+    unsigned tpage;
+    int clip[4], mask_set, marked, area[4];
+    short delta[4];
+} line_record;
+void pc_hwc_line(int x0, int y0, int x1, int y1, unsigned ca, unsigned cb, int semi, unsigned tpage, const int* clip4,
+    int mask_set, const short* delta)
+{
+    line_record r = { .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .ca = ca, .cb = cb,
+        .semi = semi, .tpage = tpage, .mask_set = mask_set };
+    if (delta)
+        memcpy(r.delta, delta, sizeof r.delta);
+    if (pc_hw_active && !pc_hw_suppress) { /* (pc_hw_line draws it: its bounds are the target's alone) */
+        const int bounds[4] = { x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, (x0 > x1 ? x0 : x1) + 1, (y0 > y1 ? y0 : y1) + 1 };
+        pc_hw_drawn_area(clip4, bounds, r.area);
+        r.marked = 1;
+    }
+    memcpy(r.clip, clip4, sizeof r.clip);
+    memcpy(record(C_LINE, sizeof r), &r, sizeof r);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+typedef struct {
+    int xy[6], uv[6], rgb[9];
+    unsigned code, tpage, clut, window;
+    int clip[4], mask_set, mask_check;
+    pc_hw_tri_decision decision;
+} triangle_record;
+void pc_hwc_triangle(const int* xy, const int* uv, const int* rgb, unsigned code, unsigned tpage, unsigned clut, unsigned window,
+    const int* clip, int mask_set, int mask_check)
+{
+    pc_hwc_triangle_effect(xy, uv, rgb, code, tpage, clut, window, clip, mask_set, mask_check, NULL);
+}
+void pc_hwc_triangle_effect(const int* xy, const int* uv, const int* rgb, unsigned code, unsigned tpage, unsigned clut, unsigned window,
+    const int* clip, int mask_set, int mask_check, const short delta[6])
+{
+    triangle_record t;
+    if (code & 4 && &pc_vram_census_sample) {
+        int u0 = uv[0], v0 = uv[1], u1 = uv[0], v1 = uv[1];
+        for (int i = 1; i < 3; i++)
+            u0 = uv[2 * i] < u0 ? uv[2 * i] : u0, u1 = uv[2 * i] > u1 ? uv[2 * i] : u1,
+            v0 = uv[2 * i + 1] < v0 ? uv[2 * i + 1] : v0, v1 = uv[2 * i + 1] > v1 ? uv[2 * i + 1] : v1;
+        pc_vram_census_sample(tpage, clut, u0, v0, u1, v1);
+    }
+    {
+        int x0 = xy[0], y0 = xy[1], x1 = xy[0], y1 = xy[1];
+        for (int i = 1; i < 3; i++)
+            x0 = xy[2 * i] < x0 ? xy[2 * i] : x0, x1 = xy[2 * i] > x1 ? xy[2 * i] : x1,
+            y0 = xy[2 * i + 1] < y0 ? xy[2 * i + 1] : y0, y1 = xy[2 * i + 1] > y1 ? xy[2 * i + 1] : y1;
+        const int bounds[4] = { x0, y0, x1 + 1, y1 + 1 };
+        pc_hw_triangle_decide(uv, code, tpage, clip, pc_hwc_mirror.is_2d, pc_hwc_mirror.poly_effect, 1, pc_hw_suppress, bounds, &t.decision);
+    }
+    if (t.decision.action != PC_HW_TRI_IGNORE) {
+        memcpy(t.xy, xy, sizeof t.xy), memcpy(t.uv, uv, sizeof t.uv), memcpy(t.rgb, rgb, sizeof t.rgb);
+        t.code = code, t.tpage = tpage, t.clut = clut, t.window = window;
+        memcpy(t.clip, clip, sizeof t.clip);
+        t.mask_set = mask_set, t.mask_check = mask_check;
+        if (delta && (delta[0] || delta[1] || delta[2] || delta[3] || delta[4] || delta[5]))
+            memcpy(record(C_SCREEN_EFFECT, 6 * sizeof(short)), delta, 6 * sizeof(short));
+        memcpy(record(C_TRIANGLE, sizeof t), &t, sizeof t);
+        if (inline_now())
+            pc_hwc_flush();
+    }
+}
+
+void pc_hwc_mark(int x0, int y0, int x1, int y1)
+{
+    int rect[4] = { x0, y0, x1, y1 };
+    memcpy(record(C_MARK, sizeof rect), rect, sizeof rect);
+    if (inline_now())
+        pc_hwc_flush();
+}
+typedef struct {
+    pc_ui_text_piece_info info;
+    unsigned rgb, code, window;
+    int mask_set, mask_check;
+    const void* command;
+    int immediate;
+} text_piece_record;
+static int text_emitting; /* the producer's knowledge: a piece's triangles are being drawn */
+int pc_hwc_text_quad(const float* xy, const int* uv, const int* rgb, unsigned code, unsigned tpage, unsigned clut, unsigned window,
+    const int* clip, int mask_set, int mask_check)
+{
+    text_piece_record q;
+    if (!pc_hw_text_quad_decide(text_emitting, xy, uv, code, tpage, clut, clip, &q.info))
+        return 0;
+    pc_ui_text_piece_call(pc_gpu_command, &q.info);
+    q.rgb = (unsigned)(rgb[0] | rgb[1] << 8 | rgb[2] << 16), q.code = code, q.window = window;
+    q.mask_set = mask_set, q.mask_check = mask_check, q.command = pc_gpu_command, q.immediate = pc_gpu_immediate;
+    memcpy(record(C_TEXT_PIECE, sizeof q), &q, sizeof q);
+    text_emitting = 1;
+    if (inline_now())
+        pc_hwc_flush();
+    return 1;
+}
+void pc_hwc_text_piece_done(void)
+{
+    text_emitting = 0;
+    record(C_TEXT_PIECE_DONE, 0);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+/* The stream digest\'s events (boot_runtime.c): records, in order with everything else, applied by the renderer. */
+typedef struct {
+    int op, n;
+    unsigned tag;
+    int v[32]; /* (a record has up to 16 values, the vertices digest note; a deferred note, 12) */
+} stream_record_t;
+void pc_hwc_stream(int op, unsigned tag, const int* v, int n)
+{
+    stream_record_t q = { op, n > 32 ? 32 : n, tag, { 0 } };
+    if (v && q.n > 0)
+        memcpy(q.v, v, (size_t)q.n * sizeof *v);
+    memcpy(record(C_STREAM, sizeof q), &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_stream_words(const uint32_t* p, unsigned n)
+{
+    unsigned char* at = record(C_STREAM_WORDS, (int)(sizeof n + n * sizeof *p));
+    memcpy(at, &n, sizeof n);
+    memcpy(at + sizeof n, p, n * sizeof *p);
+    if (inline_now())
+        pc_hwc_flush();
+}
+typedef struct {
+    unsigned tpage, clut, window;
+    int u0, v0, u1, v1;
+    int has_clip, clip[4];
+} texture_sample_record;
+void pc_hwc_texture_sample(unsigned tpage, unsigned clut, unsigned window, int u0, int v0, int u1, int v1, const int* clip4)
+{
+    /* A record, not a round trip: the renderer takes the sampled rows of a drawn area as own copies (pc_hw_sample_texture), on the GPU, and
+     * nothing reaches the game's memory. */
+    texture_sample_record q = { tpage, clut, window, u0, v0, u1, v1, clip4 != NULL, { 0, 0, 0, 0 } };
+    if (clip4)
+        memcpy(q.clip, clip4, sizeof q.clip);
+    memcpy(record(C_TEXTURE_SAMPLE, sizeof q), &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_drain(void)
+{
+    pc_rq rq = { .kind = PC_RQ_DRAIN };
+    pc_renderer_rq(&rq);
+}
+void pc_hwc_resync(void) { pc_hwc_resync_picture(NULL); }
+/* The same with a state file's picture of the target (RGBA8, 1024 x 512) put over it, or NULL. */
+void pc_hwc_resync_picture(const uint8_t* picture) { pc_hwc_resync_texmem(NULL, picture); }
+/* The same from a given texture memory (1024 x 512 halfwords, valid until it returns): the image a state file's chunk gave, which the renderer's store is
+ * rebuilt from as its cells; NULL: the renderer's own texture memory stays and the target is made from it. */
+extern void pc_frame_restored(void) __attribute__((weak)); /* draw_items.c */
+void pc_hwc_resync_texmem(const uint16_t* image, const uint8_t* picture)
+{
+    if (pc_frame_restored)
+        pc_frame_restored(); /* (a save state put back: the classic UI's records of the frame before are another time's) */
+    pc_rq rq = { .kind = PC_RQ_RESYNC, .in = image, .in_bytes = 1024 * 512 * sizeof(uint16_t), .in2 = picture };
+    pc_renderer_rq(&rq);
+}
+/* The renderer's texture memory as the provider holds it (1024 x 512 halfwords into `out`): 1 when it was there to read, 0 with no renderer (the caller's array is the owner then). */
+int pc_hwc_texmem_feed(const uint16_t* image)
+{
+    pc_rq rq = { .kind = PC_RQ_TEXMEM_FEED, .in = image, .in_bytes = 1024 * 512 * sizeof(uint16_t) };
+    return pc_renderer_rq(&rq);
+}
+int pc_hwc_texmem_read(int x, int y, int w, int h, uint16_t* out)
+{
+    pc_rq rq = { .kind = PC_RQ_TEXMEM_READ, .arg = { x, y, w, h }, .out = out, .out_bytes = (size_t)w * (size_t)h * sizeof *out };
+    return pc_renderer_rq(&rq);
+}
+int pc_hwc_texmem_view(uint16_t* out)
+{
+    pc_rq rq = { .kind = PC_RQ_TEXMEM_VIEW, .out = out, .out_bytes = 1024 * 512 * sizeof(uint16_t) };
+    return pc_renderer_rq(&rq);
+}
+/* The game's read of the drawn frame (StoreImage of a rectangle the renderer drew in): the target's pixels of exactly this rectangle as a capture reads them, packed to
+ * halfwords into `out` (w * h, rows tight), and nowhere else: the renderer has every record before it applied first. The renderer's texture memory takes the pixels
+ * too, as a read-back's (the caller notes the cells). 0 when there was nothing to read (no target: the null renderer). */
+int pc_hwc_frame_read(int x, int y, int w, int h, uint16_t* out)
+{
+    pc_rq_readback reply;
+    memset(&reply, 0, sizeof reply);
+    pc_rq rq = { .kind = PC_RQ_CAPTURE, .arg = { x, y, w, h, PC_CAPTURE_GAME_FRAME }, .out = &reply, .out_bytes = sizeof reply };
+    pc_renderer_rq(&rq);
+    int ok = reply.count == 1 && reply.rect[0].x == x && reply.rect[0].y == y && reply.rect[0].w == w && reply.rect[0].h == h && reply.rect[0].pixels;
+    if (ok)
+        memcpy(out, reply.rect[0].pixels, (size_t)w * (size_t)h * sizeof *out);
+    pc_rq_readback_free(&reply);
+    return ok;
+}
+/* The display rectangle as a capture reads it (a screenshot, a checkpoint), in `reply` (the caller frees it: pc_rq_readback_free) and nowhere else: neither the game's
+ * VRAM nor the renderer's texture memory takes it, so looking at the game does not change it. The renderer has every record before it applied first. */
+void pc_hwc_capture_view(pc_rq_readback* reply, int x, int y, int w, int h)
+{
+    memset(reply, 0, sizeof *reply);
+    pc_rq rq = { .kind = PC_RQ_CAPTURE, .arg = { x, y, w, h, PC_CAPTURE_DISPLAY }, .out = reply, .out_bytes = sizeof *reply };
+    pc_renderer_rq(&rq);
+}
+/* The whole target as a capture reads it, its own pixels (RGBA8, 1024 x 512, the 1x grid) into `rgba` and nothing else: the game's VRAM, its
+ * statics and the renderer's state are as they were (a state file's picture). False when there is no renderer to read. */
+int pc_hwc_capture_picture(uint8_t* rgba)
+{
+    pc_rq_readback reply;
+    pc_rq rq = { .kind = PC_RQ_CAPTURE, .arg = { 0, 0, 1024, 512, PC_CAPTURE_RGBA8 }, .out = &reply, .out_bytes = sizeof reply };
+    pc_renderer_rq(&rq);
+    int ok = reply.count == 1 && reply.rect[0].w == 1024 && reply.rect[0].h == 512 && reply.rect[0].pixels;
+    if (ok)
+        memcpy(rgba, reply.rect[0].pixels, (size_t)1024 * 512 * 4);
+    for (int i = 0; i < reply.count; i++)
+        free(reply.rect[i].pixels);
+    return ok;
+}
+/* ---- the emissive matcher's inputs (hw_cmd.h) ---- */
+/* The instance keys already noted, as emissive.cpp keys them (a mesh and, with a texture override, its page and CLUT): the
+ * producer sends a note once, as the matcher counts it once. An open-addressing table, rebuilt when a mesh goes. */
+static uint64_t* noted;
+static size_t noted_cap, noted_count;
+static int noted_find(uint64_t ik, size_t* at)
+{
+    size_t i = (size_t)(ik * 0x9e3779b97f4a7c15ull >> 40) & (noted_cap - 1);
+    while (noted[i]) {
+        if (noted[i] == ik + 1)
+            return *at = i, 1;
+        i = (i + 1) & (noted_cap - 1);
+    }
+    return *at = i, 0;
+}
+static void noted_add(uint64_t ik)
+{
+    if ((noted_count + 1) * 2 > noted_cap) {
+        uint64_t* old = noted;
+        size_t old_cap = noted_cap;
+        noted_cap = noted_cap ? noted_cap * 2 : 4096;
+        noted = calloc(noted_cap, sizeof *noted);
+        noted_count = 0;
+        for (size_t i = 0; i < old_cap; i++)
+            if (old[i])
+                noted_add(old[i] - 1);
+        free(old);
+    }
+    size_t at;
+    if (!noted_find(ik, &at))
+        noted[at] = ik + 1, ++noted_count;
+}
+typedef struct {
+    uint32_t mesh;
+    int count, override;
+    unsigned tpage, clut;
+    void* polygons; /* a copy, freed when applied */
+} emissive_note_record;
+void pc_hwc_emissive_note(uint32_t mesh, const void* polygons, int count, int override, unsigned tpage, unsigned clut)
+{
+    if (!mesh || !polygons || count <= 0)
+        return;
+    int texture = (override & RENDER_OVERRIDE_TEXTURE) != 0;
+    uint64_t ik = (uint64_t)mesh << 32 | (texture ? ((uint64_t)(tpage & 0xffff) << 16 | (clut & 0xffff)) : 0xffffffffu);
+    size_t at;
+    if (noted_cap && noted_find(ik, &at))
+        return;
+    noted_add(ik);
+    emissive_note_record q = { mesh, count, override, tpage, clut, malloc((size_t)count * sizeof(render_polygon)) };
+    if (!q.polygons)
+        return;
+    memcpy(q.polygons, polygons, (size_t)count * sizeof(render_polygon));
+    memcpy(record(C_EMISSIVE_NOTE, sizeof q), &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_emissive_mesh_gone(uint32_t mesh)
+{
+    if (noted_count) { /* forget the mesh's keys: rebuild without them */
+        uint64_t* old = noted;
+        size_t old_cap = noted_cap;
+        noted = calloc(noted_cap, sizeof *noted);
+        noted_count = 0;
+        for (size_t i = 0; i < old_cap; i++)
+            if (old[i] && (uint32_t)((old[i] - 1) >> 32) != mesh)
+                noted_add(old[i] - 1);
+        free(old);
+    }
+    memcpy(record(C_EMISSIVE_GONE, sizeof mesh), &mesh, sizeof mesh);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_emissive_room_mesh(uint32_t mesh, unsigned offset, unsigned tris, unsigned quads)
+{
+    unsigned v[4] = { mesh, offset, tris, quads };
+    memcpy(record(C_EMISSIVE_ROOM_MESH, sizeof v), v, sizeof v);
+    if (inline_now())
+        pc_hwc_flush();
+}
+/* The room the frame is drawn in: sent when it changes, and with every ordering table's start. */
+void pc_hwc_frame_room(void)
+{
+    static int last[3] = { -2, 0, 0 };
+    struct pc_dev_state s;
+    memset(&s, 0, sizeof s);
+    if (pc_dev_state)
+        pc_dev_state(&s);
+    int v[3] = { s.valid != 0, s.valid ? s.zone : -1, s.valid ? s.room : -1 };
+    if (!memcmp(v, last, sizeof v))
+        return;
+    memcpy(last, v, sizeof v);
+    memcpy(record(C_FRAME_ROOM, sizeof v), v, sizeof v);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+/* ---- VRAM events with their payload (hw_cmd.h) ---- */
+/* The rectangle the event leaves in the texture memory (rows in order), taken into the pool (or a block of its own) the way a raster post's
+ * pixels are: from the event's own pixels (an upload's rows, a fill's colour); the diagnostic fill (the undrawn debug's, which changes the target alone)
+ * carries none. */
+typedef struct {
+    size_t offset;
+    uint16_t* block;
+} vram_pixels;
+static unsigned char* vram_reserve(int kind, size_t record_bytes, size_t pixels)
+{
+    if (pixels > POOL_PIXELS - current->pool_used)
+        hwc_post(); /* the pool is empty in the next batch */
+    return record(kind, (int)record_bytes); /* (may hand the batch over: before the pool is used) */
+}
+static void vram_take(vram_pixels* p, int x, int y, int w, int h, const uint16_t* rows, int colour)
+{
+    size_t total = (size_t)w * (size_t)h;
+    uint16_t* at;
+    p->block = NULL, p->offset = 0;
+    if (!rows && colour < 0) { /* the diagnostic fill (the undrawn debug's): the target alone, the texture memory is left as it is */
+        p->offset = (size_t)-1;
+        return;
+    }
+    if (total <= POOL_PIXELS - current->pool_used) {
+        p->offset = current->pool_used;
+        at = current->pool + current->pool_used;
+        current->pool_used += total;
+    } else
+        at = p->block = malloc(total * sizeof *at);
+    if (rows) { /* an upload: its rows, w apart */
+        memcpy(at, rows, total * sizeof *at);
+        return;
+    }
+    if (colour >= 0) { /* a fill: one colour */
+        for (size_t i = 0; i < total; i++)
+            at[i] = (uint16_t)colour;
+        return;
+    }
+}
+static const uint16_t* vram_pixels_of(const batch* b, const vram_pixels* p) { return p->block ? p->block : p->offset == (size_t)-1 ? NULL : b->pool + p->offset; }
+typedef struct {
+    vram_pixels p;
+    uint64_t order;
+    int x, y, w, h, r, g, b;
+} vram_fill_record;
+typedef struct {
+    vram_pixels p;
+    uint64_t order;
+    int x, y, w, h;
+    pc_upload_role role;
+} vram_upload_record;
+typedef struct {
+    uint64_t order;
+    int sx, sy, dx, dy, w, h, mask_set, mask_check;
+} vram_copy_record;
+static void vram_fill_event(int x, int y, int w, int h, int r, int g, int b, int colour)
+{
+    if (!(pc_hw_active || pc_hw_store) || w <= 0 || h <= 0)
+        return;
+    vram_fill_record q = { .order = pc_hwc_next_2d_order(), .x = x, .y = y,
+        .w = w, .h = h, .r = r, .g = g, .b = b };
+    unsigned char* slot = vram_reserve(C_VRAM_FILL, sizeof q, (size_t)w * (size_t)h);
+    vram_take(&q.p, x, y, w, h, NULL, colour);
+    memcpy(slot, &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_vram_fill(int x, int y, int w, int h, int r, int g, int b) { vram_fill_event(x, y, w, h, r, g, b, -1); }
+void pc_hwc_vram_filled(int x, int y, int w, int h, int r, int g, int b, unsigned colour) { vram_fill_event(x, y, w, h, r, g, b, (int)(colour & 0xffff)); }
+void pc_hwc_vram_upload(int x, int y, int w, int h, const uint16_t* pixels, pc_upload_role role)
+{
+    if (!(pc_hw_active || pc_hw_store) || w <= 0 || h <= 0)
+        return;
+    vram_upload_record q = { .order = pc_hwc_next_2d_order(), .x = x, .y = y, .w = w, .h = h, .role = role };
+    unsigned char* slot = vram_reserve(C_VRAM_UPLOAD, sizeof q, (size_t)w * (size_t)h);
+    vram_take(&q.p, x, y, w, h, pixels, -1);
+    memcpy(slot, &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+void pc_hwc_vram_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check)
+{
+    if (!(pc_hw_active || pc_hw_store) || w <= 0 || h <= 0)
+        return;
+    vram_copy_record q = { pc_hwc_next_2d_order(), sx, sy, dx, dy, w, h, mask_set, mask_check };
+    memcpy(record(C_VRAM_COPY, (int)sizeof q), &q, sizeof q);
+    if (inline_now())
+        pc_hwc_flush();
+}
+
+/* Apply the records in order. The pending count is cleared first: the hooks called here begin with PC_HWC_SYNC and must find
+ * nothing to apply. */
+static void apply_batch(batch* b)
+{
+    int end = b->pending, at = 0;
+    while (at < end) {
+        const unsigned char* r = b->buffer + at;
+        int type = r[0];
+        ++r;
+        switch (type) {
+        case C_SET_2D: {
+            int v;
+            memcpy(&v, r, sizeof v);
+            pc_hw_set_2d(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_NARROWED:
+            if (pc_hw_set_narrowed)
+                pc_hw_set_narrowed();
+            at += 1;
+            break;
+        case C_SCREEN_EFFECT: {
+            short delta[6];
+            memcpy(delta, r, sizeof delta);
+            pc_hw_screen_effect_delta(delta);
+            at += 1 + (int)sizeof delta;
+            break;
+        }
+        case C_SET_PRECISE: {
+            float v[6];
+            memcpy(v, r, sizeof v);
+            pc_hw_set_precise(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_DEPTH: {
+            int v[3];
+            memcpy(v, r, sizeof v);
+            pc_hw_set_depth(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_PACKET: {
+            const void* v;
+            memcpy(&v, r, sizeof v);
+            pc_hw_set_packet(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_FLIPPED_UV: {
+            int v[12];
+            memcpy(v, r, sizeof v);
+            pc_hw_set_flipped_uv(v, v + 6);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_BOUNDS: {
+            bounds_record b;
+            memcpy(&b, r, sizeof b);
+            pc_hw_set_bounds(b.x0, b.y0, b.x1, b.y1, b.code, b.tpage, b.clut, b.has_uv ? b.uv : NULL, b.clip, b.order);
+            at += 1 + (int)sizeof b;
+            break;
+        }
+        case C_FRAME_MENU_MODEL: {
+            int on;
+            memcpy(&on, r, sizeof on);
+            pc_hw_frame_menu_model(on);
+            at += 1 + (int)sizeof on;
+            break;
+        }
+        case C_STREAM: {
+            stream_record_t q;
+            memcpy(&q, r, sizeof q);
+            pc_stream_apply(q.op, q.tag, q.v, q.n);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_UI_POSITION: {
+            uint64_t order;
+            memcpy(&order, r, sizeof order);
+            pc_hw_ui_position(order);
+            at += 1 + (int)sizeof order;
+            break;
+        }
+        case C_FRAME_UI: {
+            int count;
+            memcpy(&count, r, sizeof count);
+            static pc_ui_record ui[PC_UI_RECORDS];
+            size_t bytes = (size_t)count * sizeof *ui;
+            memcpy(ui, r + sizeof count, bytes);
+            pc_hw_frame_ui(ui, count);
+            at += 1 + (int)(sizeof count + bytes);
+            break;
+        }
+        case C_STREAM_WORDS: {
+            unsigned n;
+            memcpy(&n, r, sizeof n);
+            uint32_t words[256];
+            memcpy(words, r + sizeof n, n * sizeof *words);
+            pc_stream_apply_words(words, n);
+            at += 1 + (int)(sizeof n + n * sizeof *words);
+            break;
+        }
+        case C_TEXTURE_SAMPLE: {
+            texture_sample_record q;
+            memcpy(&q, r, sizeof q);
+            pc_hw_sample_texture(q.tpage, q.clut, q.window, q.u0, q.v0, q.u1, q.v1, q.has_clip ? q.clip : NULL);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_SET_SUPPRESS: {
+            int v;
+            memcpy(&v, r, sizeof v);
+            pc_hw_set_suppress(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_EXACT: {
+            exact_record e;
+            memcpy(&e, r, sizeof e);
+            pc_hw_set_exact(e.xy, e.cover, e.order);
+            at += 1 + (int)sizeof e;
+            break;
+        }
+        case C_CLEAR_EXACT:
+            pc_hw_clear_exact();
+            at += 1;
+            break;
+        case C_UI_MOTION: {
+            pc_ui_motion motion;
+            memcpy(&motion, r, sizeof motion);
+            pc_hw_ui_motion(&motion);
+            at += 1 + (int)sizeof motion;
+            break;
+        }
+        case C_PHOTO_EFFECT: {
+            photo_effect_submission submission;
+            memcpy(&submission, r, sizeof submission);
+            pc_hw_photo_effect_now(&submission, r + sizeof submission);
+            at += 1 + (int)(sizeof submission + submission.state_bytes + submission.table_bytes);
+            break;
+        }
+        case C_PHOTO_EFFECT_END:
+            pc_hw_photo_effect_end_now();
+            ++at;
+            break;
+        case C_PHOTO_PLACEMENT: {
+            int header[3];
+            memcpy(header, r, sizeof header);
+            pc_hw_photo_placement_now(r + sizeof header, header[0], header[1], header[2]);
+            at += 1 + (int)(sizeof header + header[0] * sizeof(int64_t));
+            break;
+        }
+        case C_PHOTO_PLACEMENT_END:
+            pc_hw_photo_placement_end_now();
+            ++at;
+            break;
+        case C_DIALOGUE_END: {
+            int end[3];
+            memcpy(end, r, sizeof end);
+            pc_hw_dialogue_end(end[0], end[1], end[2]);
+            at += 1 + (int)sizeof end;
+            break;
+        }
+        case C_SKIP_PRESENT: {
+            unsigned v;
+            memcpy(&v, r, sizeof v);
+            pc_hw_skip_present_now(v);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_UI_DRAW_SETTINGS: {
+            pc_ui_draw_settings settings;
+            memcpy(&settings, r, sizeof settings);
+            pc_hw_set_ui_draw_settings(&settings);
+            at += 1 + (int)sizeof settings;
+            break;
+        }
+        case C_SET_SETTINGS: {
+            draw_settings_record v;
+            memcpy(&v, r, sizeof v);
+            pc_hw_set_settings(v.draw);
+            native_renderer = v.native;
+            camera_renderer = v.camera;
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_SET_VIEW: {
+            int narrowing;
+            memcpy(&narrowing, r, sizeof narrowing);
+            pc_hw_set_view(narrowing);
+            at += 1 + (int)sizeof narrowing;
+            break;
+        }
+        case C_SET_ATTR: {
+            struct {
+                pc_hw_attr attr;
+                int x, w;
+            } a;
+            memcpy(&a, r, sizeof a);
+            pc_hw_set_attr(&a.attr, a.x, a.w);
+            at += 1 + (int)sizeof a;
+            break;
+        }
+        case C_SPHERE: {
+            pc_hw_sphere_seg segment;
+            memcpy(&segment, r, sizeof segment);
+            pc_hw_set_sphere(&segment);
+            at += 1 + (int)sizeof segment;
+            break;
+        }
+        case C_NATIVE_MARKER: {
+            struct {
+                unsigned list;
+                int x, y, clip[4];
+                unsigned window;
+                int mask;
+            } m;
+            memcpy(&m, r, sizeof m);
+            if (pc_hw_native_marker)
+                pc_hw_native_marker(m.list, m.x, m.y, m.clip, m.window, m.mask);
+            at += 1 + (int)sizeof m;
+            break;
+        }
+        case C_NATIVE_TRANSLUCENT: {
+            struct {
+                unsigned list;
+                int first, count, x, y, clip[4];
+                unsigned window;
+                int mask;
+            } m;
+            memcpy(&m, r, sizeof m);
+            if (pc_hw_native_translucent)
+                pc_hw_native_translucent(m.list, m.first, m.count, m.x, m.y, m.clip, m.window, m.mask);
+            at += 1 + (int)sizeof m;
+            break;
+        }
+        case C_OT_NATIVE_AREA: {
+            int clip[4];
+            memcpy(clip, r, sizeof clip);
+            if (pc_hw_ot_native_area)
+                pc_hw_ot_native_area(clip);
+            at += 1 + (int)sizeof clip;
+            break;
+        }
+        case C_RECT: {
+            rect_record q;
+            memcpy(&q, r, sizeof q);
+            const void* was = pc_gpu_command; /* the hook reads the packet it draws from here */
+            pc_gpu_command = q.command;
+            int was_immediate = pc_gpu_immediate;
+            pc_gpu_immediate = q.immediate;
+            pc_hw_set_call(q.string, q.advance);
+            if (q.marked)
+                pc_hw_mark_drawn(q.area);
+            pc_hw_rect(q.x, q.y, q.w, q.h, q.u, q.v, q.color, q.code, q.tpage, q.clut, q.window, q.clip, q.mask_set, q.mask_check);
+            pc_hw_set_call(0, -1.0f);
+            pc_gpu_immediate = was_immediate;
+            pc_gpu_command = was;
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_LINE: {
+            line_record q;
+            memcpy(&q, r, sizeof q);
+            if (q.marked)
+                pc_hw_mark_drawn(q.area);
+            pc_hw_screen_line_delta(q.delta);
+            pc_hw_line(q.x0, q.y0, q.x1, q.y1, q.ca, q.cb, q.semi, q.tpage, q.clip, q.mask_set);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_TRIANGLE: {
+            triangle_record t;
+            memcpy(&t, r, sizeof t);
+            pc_hw_triangle_apply(t.xy, t.uv, t.rgb, t.code, t.tpage, t.clut, t.window, t.clip, t.mask_set, t.mask_check,
+                &t.decision);
+            at += 1 + (int)sizeof t;
+            break;
+        }
+        case C_TEXT_PIECE: {
+            text_piece_record q;
+            memcpy(&q, r, sizeof q);
+            int was_immediate = pc_gpu_immediate;
+            pc_gpu_immediate = q.immediate;
+            pc_hw_text_piece_apply(&q.info, q.rgb, q.code, q.window, q.mask_set, q.mask_check, q.command);
+            pc_gpu_immediate = was_immediate;
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_TEXT_PIECE_DONE:
+            pc_hw_text_piece_end();
+            at += 1;
+            break;
+        case C_EMISSIVE_NOTE: {
+            emissive_note_record q;
+            memcpy(&q, r, sizeof q);
+            pc_emissive_note_instance(q.mesh, q.polygons, q.count, q.override, q.tpage, q.clut);
+            free(q.polygons);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_EMISSIVE_GONE: {
+            uint32_t mesh;
+            memcpy(&mesh, r, sizeof mesh);
+            pc_emissive_mesh_gone(mesh);
+            at += 1 + (int)sizeof mesh;
+            break;
+        }
+        case C_EMISSIVE_ROOM_MESH: {
+            unsigned v[4];
+            memcpy(v, r, sizeof v);
+            pc_emissive_room_mesh(v[0], v[1], v[2], v[3]);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_FRAME_ROOM: {
+            int v[3];
+            memcpy(v, r, sizeof v);
+            pc_emissive_frame_room(v[0], v[1], v[2]);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_BEGIN_OT:
+            pc_hw_begin_ot();
+            at += 1;
+            break;
+        case C_END_OT:
+            pc_hw_end_ot();
+            at += 1;
+            break;
+        case C_FRAME_BACKGROUND: {
+            int v[5];
+            memcpy(v, r, sizeof v);
+            pc_hw_frame_background((pc_view_background)v[0], v + 1);
+            at += 1 + (int)sizeof v;
+            break;
+        }
+        case C_VRAM_FILL: {
+            vram_fill_record q;
+            memcpy(&q, r, sizeof q);
+            pc_hw_fill(q.x, q.y, q.w, q.h, q.r, q.g, q.b, vram_pixels_of(b, &q.p), q.order);
+            free(q.p.block);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_VRAM_UPLOAD: {
+            vram_upload_record q;
+            memcpy(&q, r, sizeof q);
+            pc_hw_upload(q.x, q.y, q.w, q.h, vram_pixels_of(b, &q.p), q.role, q.order);
+            free(q.p.block);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_VRAM_COPY: {
+            vram_copy_record q;
+            memcpy(&q, r, sizeof q);
+            pc_hw_copy(q.sx, q.sy, q.dx, q.dy, q.w, q.h, q.mask_set, q.mask_check, q.order);
+            at += 1 + (int)sizeof q;
+            break;
+        }
+        case C_MARK: {
+            int rect[4];
+            memcpy(rect, r, sizeof rect);
+            pc_hw_mark(rect[0], rect[1], rect[2], rect[3]);
+            at += 1 + (int)sizeof rect;
+            break;
+        }
+        default:
+            return; /* (cannot happen: the records are this file's) */
+        }
+    }
+    b->pool_used = 0; /* (the payloads are applied) */
+}
+struct apply_args {
+    batch* b;
+};
+static void apply_call(void* arg)
+{
+    batch* b = ((struct apply_args*)arg)->b;
+    pc_rt_set_frame_vsync(b->vsync);
+    apply_batch(b);
+    __atomic_store_n(&b->busy, 0, __ATOMIC_RELEASE);
+}
+/* Hand the current batch over: the renderer applies it in order (in place, or on its thread), and the producer's count starts again. The
+ * records the apply's own hooks find pending are none: the count is cleared first. */
+static void hwc_post(void)
+{
+    if (pc_rt_on_thread() || !pc_hwc_pending)
+        return;
+    batch* b = current;
+    b->pending = pc_hwc_pending;
+    b->vsync = pc_vsync_count();
+    pc_hwc_pending = 0;
+    struct apply_args args = { b };
+    if (pc_render_thread && &pc_vk_active && pc_vk_active) {
+        if (pc_emissive_catalog_publish)
+            pc_emissive_catalog_publish();
+        if (pc_materials_publish)
+            pc_materials_publish();
+        if (pc_material_graph_publish)
+            pc_material_graph_publish();
+        if (pc_material_detail_publish)
+            pc_material_detail_publish();
+    }
+    if (pc_render_thread >= 2) {
+        __atomic_store_n(&b->busy, 1, __ATOMIC_RELAXED);
+        pc_rt_post(apply_call, &args, sizeof args);
+        /* the next free batch (the renderer gives them back as it applies) */
+        for (;;) {
+            for (int k = 1; k <= BATCHES; k++)
+                if (!__atomic_load_n(&batches[(b - batches + k) % BATCHES].busy, __ATOMIC_ACQUIRE)) {
+                    current = &batches[(b - batches + k) % BATCHES];
+                    return;
+                }
+            pc_rt_drain();
+        }
+    }
+    if (pc_render_thread)
+        pc_rt_call(apply_call, &args); /* (lockstep: the thread applies it, the game thread waits) */
+    else
+        apply_call(&args);
+}
+void pc_hwc_post(void) { hwc_post(); }
+/* Before a hook that reads or writes the renderer's state from the game thread (PC_HWC_SYNC): everything recorded is applied, and with a
+ * renderer thread running on its own, everything posted before (frames included) is done. */
+/* ROOD_RT_TRACE=3: who calls the draining flush from the game thread (a histogram by return address, printed at exit). */
+static struct {
+    void* at;
+    unsigned long long n;
+} flush_callers[32];
+static void flush_caller_note(void* at)
+{
+    for (int i = 0; i < 32; i++) {
+        if (flush_callers[i].at == at || !flush_callers[i].at) {
+            flush_callers[i].at = at, ++flush_callers[i].n;
+            return;
+        }
+    }
+}
+void pc_hwc_flush_report(void)
+{
+    for (int i = 0; i < 32; i++)
+        if (flush_callers[i].at)
+            fprintf(stderr, "[render]   flush from %p: %llu\n", flush_callers[i].at, flush_callers[i].n);
+}
+void pc_hwc_flush(void)
+{
+    if (pc_rt_on_thread())
+        return;
+    if (pc_render_thread >= 2)
+        flush_caller_note(__builtin_return_address(0));
+    hwc_post();
+    if (pc_render_thread >= 2)
+        pc_rt_drain();
+}

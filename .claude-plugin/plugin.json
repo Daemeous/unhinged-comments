@@ -1,0 +1,10 @@
+{
+  "name": "unhinged-comments",
+  "version": "1.0.0",
+  "description": "Code comments in the voice of an exhausted game-engine programmer at 3am before ship. Loud, apologetic, haunted, and always technically accurate.",
+  "author": {
+    "name": "Daemeous"
+  },
+  "license": "CC0-1.0",
+  "keywords": ["comments", "humor", "code-review", "skill"]
+}
