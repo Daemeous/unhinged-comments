@@ -11,7 +11,7 @@ A Claude Code skill that writes code comments the way they get written at a game
  * Frame 40 is watching. */
 ```
 
-That comment is from a real run on [rood-boi](https://github.com/noprompt/rood-boi). Everything in it is true. There really was a frame 40, its reader really was never found, and the last line is a real testing instruction.
+That comment is from a real run on renderer work in [my fork](https://github.com/Daemeous/rood-boi) of [rood-boi](https://github.com/noprompt/rood-boi). Everything in it is true. There really was a frame 40, its reader really was never found, and the last line is a real testing instruction.
 
 ## The one rule
 
@@ -56,5 +56,5 @@ Then ask for it: *"add unhinged comments to the render thread"*, *"make the comm
 ## Credits and licence
 
 - The voice is calibrated on Valve's Source engine comments. Comments marked *(Source SDK 2013)* are from Valve's public [source-sdk-2013](https://github.com/ValveSoftware/source-sdk-2013). Others are brief quotes from the leaked Source code, used for commentary, with file paths left out. All quoted Valve comments remain Valve's. They are not covered by this repo's licence.
-- The example uses code from [rood-boi](https://github.com/noprompt/rood-boi) (CC0).
+- The example code is from [my fork of rood-boi](https://github.com/Daemeous/rood-boi): upstream [noprompt/rood-boi](https://github.com/noprompt/rood-boi) plus renderer changes written with Claude Code (branches [`rt-spin-wait`](https://github.com/Daemeous/rood-boi/tree/rt-spin-wait) and [`rt-item-async`](https://github.com/Daemeous/rood-boi/tree/rt-item-async), submitted upstream as [PR #53](https://github.com/noprompt/rood-boi/pull/53) and [PR #54](https://github.com/noprompt/rood-boi/pull/54)). Both are CC0. The comments were added for this example only. They are not in either repo.
 - Everything else in this repo is released under [CC0 1.0](LICENSE).
