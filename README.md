@@ -17,7 +17,7 @@ That comment is from a real run on renderer work in [my fork](https://github.com
 
 I asked Claude to optimise some badly inefficient renderer code in my rood-boi port, then left the house for a few hours. When I got back and sat down, a test build of the game popped up on my screen and started playing itself in front of my eyes. Claude had been fighting the code the whole time and was still going: bisecting, reverting, getting a VM killed, and starting again.
 
-Any human programmer would have been screaming into the comments by then. Claude was calm and polite about all of it. I felt that work deserved a voice that matched it.
+Any of us wetware programmers would have been screaming into the comments by then. Claude was calm and polite about all of it. I felt it deserved a voice to vent the frustration the rest of us meat-based models would have felt.
 
 I'd also just been reading Valve's Source engine comments, which are the gold standard for this kind of tired, honest, slightly broken voice. So that's where the skill learned to talk, and the rood-boi code was the first thing it talked about.
 
