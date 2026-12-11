@@ -15,7 +15,7 @@ That comment is from a real run on renderer work in [my fork](https://github.com
 
 ## Why this exists
 
-I asked Claude to optimise some badly inefficient renderer code in my rood-boi port, then left the house for a few hours. When I got back and sat down, it immediately started another test build. It had been fighting the code the whole time and was still going: bisecting, reverting, getting a VM killed, and starting again.
+I asked Claude to optimise some badly inefficient renderer code in my rood-boi port, then left the house for a few hours. When I got back and sat down, a test build of the game popped up on my screen and started playing itself in front of my eyes. Claude had been fighting the code the whole time and was still going: bisecting, reverting, getting a VM killed, and starting again.
 
 Any human programmer would have been screaming into the comments by then. Claude was calm and polite about all of it. I felt that work deserved a voice that matched it.
 
