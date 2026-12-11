@@ -2,7 +2,7 @@
 
 A real run of the skill on three files from [my fork of rood-boi](https://github.com/Daemeous/rood-boi) (CC0), right after the work on [issue #50](https://github.com/noprompt/rood-boi/issues/50): the classic map was slow on Windows.
 
-**Where the code comes from:** [noprompt/rood-boi](https://github.com/noprompt/rood-boi) is the upstream PC port. The renderer changes being commented on were written with Claude Code on my fork, in branches [`rt-spin-wait`](https://github.com/Daemeous/rood-boi/tree/rt-spin-wait) ([PR #53](https://github.com/noprompt/rood-boi/pull/53)) and [`rt-item-async`](https://github.com/Daemeous/rood-boi/tree/rt-item-async) ([PR #54](https://github.com/noprompt/rood-boi/pull/54)). Both PRs were open upstream when this example was made. "Upstream" in the comments means noprompt/rood-boi. The unhinged comments themselves exist only in this example. They were never committed to either repo.
+**Where the code comes from:** [noprompt/rood-boi](https://github.com/noprompt/rood-boi) is the upstream PC port. The renderer changes being commented on were written with Claude Code on my fork, in branches [`rt-spin-wait`](https://github.com/Daemeous/rood-boi/tree/rt-spin-wait) ([PR #53](https://github.com/noprompt/rood-boi/pull/53)) and [`rt-item-async`](https://github.com/Daemeous/rood-boi/tree/rt-item-async) ([PR #54](https://github.com/noprompt/rood-boi/pull/54)). Both PRs were open upstream when this example was made. "Those who came before me" in the comments means noprompt/rood-boi, whose own notes had already run into the same problem. The unhinged comments themselves exist only in this example. They were never committed to either repo.
 
 ## What actually happened
 

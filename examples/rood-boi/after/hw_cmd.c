@@ -129,7 +129,7 @@ static void hwc_post(void);
  * THIS IS A WHITELIST. IT IS A WHITELIST ON PURPOSE. DO NOT "SIMPLIFY" IT INTO A BLACKLIST. I HAVE BEEN TO THE BLACKLIST.
  * THERE IS NOTHING THERE FOR YOU. Here lies everything that came before it:
  *  1. "Just read the code and find who reads the game." Suspected the pc_frame_drawing_* globals: NO (read at record time).
- *     Suspected the scratch packet buffer: NO (per-item arena). Upstream hit this exact wall before me and left a note: "the
+ *     Suspected the scratch packet buffer: NO (per-item arena). Those who came before me hit this exact wall in ages past and left a note: "the
  *     drain is carrying something ... not found, reverted". THEY REVERTED. THEY KNEW. I DID NOT LISTEN.
  *  2. ROOD_ITEM_SYNC=0, single-threaded, build_compare: map 30/409 frames WRONG, data 22/434 WRONG. Text glyphs just...
  *     leaving. Letters falling off the menu like teeth in a dream.
